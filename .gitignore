@@ -365,3 +365,7 @@ FodyWeavers.xsd
 /SmartHome.Worker/.env_for_local
 /SmartHome.Api/.env
 /SmartHome.Api/.env_for_local
+/SmartHome.Worker/.env
+/SmartHome.Worker/.env_for_local
+/SmartHome.Api/.env
+/SmartHome.Api/.env_for_local
