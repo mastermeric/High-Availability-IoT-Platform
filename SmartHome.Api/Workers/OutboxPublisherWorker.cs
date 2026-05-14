@@ -1,10 +1,15 @@
 ﻿using Dapper;
 using MassTransit;
+using Microsoft.Extensions.FileSystemGlobbing.Internal;
 using Microsoft.Extensions.Options;
 using Npgsql;
+using OpenTelemetry.Trace;
 using RabbitMQ.Client;
 using SmartHome.Api.Infrastructure.Messaging;
 using System.Data.Common;
+using System.Runtime.Intrinsics.X86;
+using static MassTransit.Logging.DiagnosticHeaders.Messaging;
+using static MassTransit.Transports.ReceiveEndpoint;
 
 namespace SmartHome.Api.Workers;
 
@@ -127,9 +132,15 @@ public sealed class OutboxPublisherWorker : BackgroundService
     {
         await using var connection = await _dataSource.OpenConnectionAsync(ct);
         await using var tx = await connection.BeginTransactionAsync(ct);
+        const int BatchSize = 1000;
 
-        // retry_count < @MaxRetryCount => yani Çok hata alan mesajları tekrar deneme
-        var messages = (await connection.QueryAsync<OutboxMessageRow>(
+
+    // retry_count < @MaxRetryCount => yani Çok hata alan mesajları tekrar deneme
+    // FOR UPDATE  -> Bu satırları transaction boyunca lockla.
+    // SKIP LOCKED -> Eğer başka worker lockladıysa bekleme. Atla geç.
+    // Bunlar çok önemli çünkü : 3 tane OutboxPublisherWorker pod aynı anda SELECT yapabilir..
+    // Bu pattern Production’da "Competing Consumers Pattern" olarak geçer..
+    var messages = (await connection.QueryAsync<OutboxMessageRow>(
             """
             SELECT
                 id AS Id,
@@ -140,10 +151,10 @@ public sealed class OutboxPublisherWorker : BackgroundService
             WHERE status = 'Pending' 
             AND retry_count < @MaxRetryCount
             ORDER BY occurred_at ASC, id ASC
-            LIMIT 100
+            LIMIT @BatchSize
             FOR UPDATE SKIP LOCKED;
             """,
-            new { MaxRetryCount },
+            new { MaxRetryCount , BatchSize  },
             transaction: tx)).AsList();
 
         if (messages.Count == 0)
@@ -173,6 +184,11 @@ public sealed class OutboxPublisherWorker : BackgroundService
                     body: body,
                     cancellationToken: ct);
 
+                _logger.LogInformation(
+                    "Outbox message published. MessageId={MessageId}, RoutingKey={RoutingKey}",
+                    message.Id,
+                    message.RoutingKey);
+
                 var updated = await connection.ExecuteAsync(
                     """
                     UPDATE outbox_messages
@@ -188,6 +204,8 @@ public sealed class OutboxPublisherWorker : BackgroundService
 
                 //👉 DB update gerçekten oldu mu? Yani mesajın durumu gerçekten 'Processed' mi ?
                 // "Mesaj publish edildi ama DB update başarısız" demek..
+                // Rabbit publish oldu.. ama DB status update olmadı..
+                // Bu durumda: Mesaj tekrar publish olabilir. Yani: "at-least-once delivery" gerçeğiyle yüzleşiyorsun :)
                 if (updated != 1)
                 {
                     _logger.LogWarning(
@@ -207,8 +225,13 @@ public sealed class OutboxPublisherWorker : BackgroundService
             }
             catch (Exception ex)
             {
-                //5 denemeye kadar → tekrar dene .. 5'ten sonra → bırak (Failed)
-                // bu sirada hatayi DB e yaz.. 
+
+                _logger.LogWarning(
+                    "Outbox retry scheduled. MessageId={MessageId}",
+                    message.Id);
+
+                // RETRY önemli : 5 denemeye kadar → tekrar dene .. 5'ten sonra → bırak (Failed) .. bu sirada hatayi DB e yaz.. 
+                // NOT : "Failed" -> DLQ değil.  Bu: Outbox internal retry failure state .. DLQ başka katman: Rabbit consumer mesajı işleyemediğinde
                 await connection.ExecuteAsync(
                     """
                     UPDATE outbox_messages

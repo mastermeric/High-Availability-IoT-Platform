@@ -1,8 +1,12 @@
-﻿using Microsoft.Extensions.Options;
+﻿using Dapper;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.Extensions.Options;
+using Npgsql;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
-using SmartHome.Api.Infrastructure.Messaging;
+using SmartHome.Worker.Infrastructure.Messaging;
 using System.Text;
+using System.Threading.Channels;
 
 //  Consumer Worker Ne Yapar ? 
 //→ RabbitMQ’ya bağlanır
@@ -13,12 +17,15 @@ using System.Text;
 //→ Başarılıysa ACK verir
 //→ Hatalıysa NACK verir
 
-namespace SmartHome.Api.Workers;
+namespace SmartHome.Worker.Workers;
 
 public sealed class TelemetryEventConsumerWorker : BackgroundService
 {
     private readonly RabbitMqOptions _options;
     private readonly ILogger<TelemetryEventConsumerWorker> _logger;
+
+    // Aslında DB lazım değildi ama ; "at-least-once delivery" icin "processed_messages " tablosundan kontro ledeceğiz
+    private readonly NpgsqlDataSource _dataSource;
 
     private IConnection? _connection;
     private IChannel? _channel;
@@ -34,10 +41,13 @@ public sealed class TelemetryEventConsumerWorker : BackgroundService
 
     public TelemetryEventConsumerWorker(
         IOptions<RabbitMqOptions> options,
-        ILogger<TelemetryEventConsumerWorker> logger)
+        ILogger<TelemetryEventConsumerWorker> logger,
+        NpgsqlDataSource dataSource
+        )
     {
         _options = options.Value;
         _logger = logger;
+        _dataSource = dataSource;
     }
 
 
@@ -50,8 +60,10 @@ public sealed class TelemetryEventConsumerWorker : BackgroundService
             try
             {
                 var rabbitReady = await EnsureRabbitMqAsync(stoppingToken);
+                var dbReady = await EnsureDatabaseReadyAsync(stoppingToken);
 
-                if (rabbitReady)
+
+                if (dbReady && rabbitReady)
                 {
                     await Task.Delay(Timeout.Infinite, stoppingToken);
                 }
@@ -68,6 +80,22 @@ public sealed class TelemetryEventConsumerWorker : BackgroundService
         }
     }
 
+
+    private async Task<bool> EnsureDatabaseReadyAsync(CancellationToken ct)
+    {
+        try
+        {
+            await using var connection = await _dataSource.OpenConnectionAsync(ct);
+            await connection.ExecuteAsync("SELECT 1");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Database is not available. TelemetryEventConsumerWorker will retry.");
+            NpgsqlConnection.ClearAllPools();
+            return false;
+        }
+    }
 
     private async Task<bool> EnsureRabbitMqAsync(CancellationToken ct)
     {
@@ -146,40 +174,103 @@ public sealed class TelemetryEventConsumerWorker : BackgroundService
                 routingKey: RoutingKey,
                 cancellationToken: ct);
 
-
+            // NOT: "Prefetch = consumer buffer"  !
             // Consumer aynı anda en fazla 10 işlenmemiş mesaj alsın.
             // Consumer boğulmasın... RabbitMQ 10 mesaj verir, ACK geldikçe yenisini verir. Bu backpressure sağlar.
             await _channel.BasicQosAsync(
                 prefetchSize: 0,
-                prefetchCount: 10,
+                prefetchCount: 100,
                 global: false,
                 cancellationToken: ct);
 
             var consumer = new AsyncEventingBasicConsumer(_channel);
 
+
+
             consumer.ReceivedAsync += async (_, ea) =>
             {
                 try
                 {
+                    if (!Guid.TryParse(ea.BasicProperties.MessageId, out var messageId))
+                        throw new InvalidOperationException("RabbitMQ MessageId is missing or invalid.");
+
+                    await using var connection = await _dataSource.OpenConnectionAsync(ct);
+                    await using var tx = await connection.BeginTransactionAsync(ct);
+
+                    var alreadyProcessed = await connection.ExecuteScalarAsync<bool>(
+                        """
+                        SELECT EXISTS (
+                            SELECT 1
+                            FROM processed_messages
+                            WHERE message_id = @MessageId
+                        );
+                        """,
+                        new { MessageId = messageId },
+                        tx);
+
+                    if (alreadyProcessed)
+                    {
+                        await tx.CommitAsync(ct);
+
+                        _logger.LogDebug(
+                            "Duplicate RabbitMQ message skipped. MessageId={MessageId}, RoutingKey={RoutingKey}",
+                            messageId,
+                            ea.RoutingKey);
+
+                        await _channel!.BasicAckAsync(
+                            deliveryTag: ea.DeliveryTag,
+                            multiple: false,
+                            cancellationToken: ct);
+
+                        return;
+                    }
+
                     var json = Encoding.UTF8.GetString(ea.Body.ToArray());
 
-                    _logger.LogInformation(
-                        "Telemetry event received. RoutingKey={RoutingKey}, MessageId={MessageId}",
-                        ea.RoutingKey,
-                        ea.BasicProperties.MessageId);
+                    _logger.LogDebug(
+                        "Telemetry event received. MessageId={MessageId}, RoutingKey={RoutingKey}",
+                        messageId,
+                        ea.RoutingKey);
 
                     //DLQ test ------------------------------------------------
                     //throw new InvalidOperationException("DLQ test exception");
                     //---------------------------------------------------------
 
-                    await _channel.BasicAckAsync(
+                    //---------- Busienss Logicler ----------------------------
+                    // Example: update projection, trigger alert, enrich event, etc.
+                    // TODO :  deserialize yok
+                    // TODO :  business processing yok
+                    // TODO :  idempotency yok
+                    //---------------------------------------------------------
+
+                    await connection.ExecuteAsync(
+                        """
+                        INSERT INTO processed_messages (
+                            message_id,
+                            processed_at_utc
+                        )
+                        VALUES (
+                            @MessageId,
+                            now()
+                        );
+                        """,
+                        new { MessageId = messageId },
+                        tx);
+
+                    await tx.CommitAsync(ct);
+
+                    await _channel!.BasicAckAsync(
                         deliveryTag: ea.DeliveryTag,
                         multiple: false,
                         cancellationToken: ct);
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogError(ex, "Telemetry event consumer failed.");
+                    _logger.LogError(
+                        ex,
+                        "Telemetry event consumer failed. MessageId={MessageId}, RoutingKey={RoutingKey}",
+                        ea.BasicProperties.MessageId,
+                        ea.RoutingKey);
 
                     // NACK : Yani, mesajı işleyemedim, tekrar queue’ya koy.
                     await _channel!.BasicNackAsync(

@@ -6,12 +6,11 @@ namespace SmartHome.Infrastructure.Devices;
 
 public sealed class DeviceStateRepository : IDeviceStateRepository
 {
-    private readonly string _connectionString;
+    private readonly NpgsqlDataSource _dataSource;
 
-    public DeviceStateRepository(IConfiguration configuration)
+    public DeviceStateRepository(NpgsqlDataSource dataSource)
     {
-        _connectionString = configuration.GetConnectionString("Postgres")
-            ?? throw new InvalidOperationException("Postgres connection string not found.");
+        _dataSource = dataSource;
     }
 
     public async Task<IReadOnlyList<LatestDeviceStateResponse>> GetLatestStateAsync(
@@ -31,7 +30,7 @@ public sealed class DeviceStateRepository : IDeviceStateRepository
             ORDER BY metric_type;
             """;
 
-        await using var connection = new NpgsqlConnection(_connectionString);
+        await using var connection = await _dataSource.OpenConnectionAsync(ct);
 
         var result = await connection.QueryAsync<LatestDeviceStateResponse>(
             new CommandDefinition(

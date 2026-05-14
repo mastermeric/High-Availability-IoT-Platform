@@ -1,3 +1,5 @@
 <Solution>
+  <Project Path="load_generator/SmartHome.LoadGenerator/SmartHome.LoadGenerator.csproj" />
   <Project Path="SmartHome.Api/SmartHome.Api.csproj" />
+  <Project Path="SmartHome.Worker/SmartHome.Worker.csproj" Id="94cc65db-e299-422f-8d31-3d5a0e5423d0" />
 </Solution>

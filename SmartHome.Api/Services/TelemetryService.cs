@@ -8,13 +8,16 @@ namespace SmartHome.Api.Services;
 public sealed class TelemetryService
 {
     private readonly NpgsqlDataSource _dataSource;
+    private readonly ILogger<TelemetryService> _logger;
 
-    public TelemetryService(NpgsqlDataSource dataSource)
+
+    public TelemetryService(NpgsqlDataSource dataSource, ILogger<TelemetryService> logger)
     {
         _dataSource = dataSource;
+        _logger = logger;
     }
 
-    public async Task IngestAsync(
+    public async Task<TelemetryIngestResult> IngestAsync(
         TelemetryIngestRequest request,
         Guid correlationId,
         CancellationToken ct
@@ -27,6 +30,7 @@ public sealed class TelemetryService
         var outboxId = Guid.NewGuid();
 
         // 1. telemetry insert
+        //"ON CONFLICT -> DO NOTHING" duplicate telemetry için doğru ve basit çözüm.
         var inserted = await conn.ExecuteAsync(
             """
                 INSERT INTO telemetry_ingest_log
@@ -67,9 +71,18 @@ public sealed class TelemetryService
 
         if (inserted == 0)
         {
+            // Duplicate log
+            _logger.LogInformation(
+                "Duplicate telemetry ignored. DeviceId: {DeviceId}, MetricType: {MetricType}, CorrelationId: {CorrelationId}",
+                request.DeviceId,
+                request.MetricType,
+                correlationId);
+
             await tx.CommitAsync(ct);
-            return;
+            return TelemetryIngestResult.Duplicate; // Duplicate durumda:
         }
+
+
 
         // routing key        
         var routingKey = $"{request.TenantId}.telemetry.{request.MetricType}.received.v1";
@@ -124,6 +137,20 @@ public sealed class TelemetryService
             tx
         );
 
+
+        // Successful ingest log
+        _logger.LogInformation(
+            "Telemetry ingested. DeviceId: {DeviceId}, MetricType: {MetricType}, CorrelationId: {CorrelationId}",
+            request.DeviceId,
+            request.MetricType,
+            correlationId);
         await tx.CommitAsync(ct);
+        return TelemetryIngestResult.Inserted;
+    }
+
+    public enum TelemetryIngestResult
+    {
+        Inserted,
+        Duplicate
     }
 }

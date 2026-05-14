@@ -1,5 +1,7 @@
 ﻿using Dapper;
+using MassTransit.Futures.Contracts;
 using Npgsql;
+using System.Reflection;
 
 namespace SmartHome.Api.Workers;
 
@@ -73,6 +75,8 @@ public sealed class LatestDeviceStateProjectionWorker : BackgroundService
             await using var connection = await _dataSource.OpenConnectionAsync(ct);
             await using var tx = await connection.BeginTransactionAsync(ct);
 
+            // Bu tablo worker’ın “en son nerede kaldığını” tutuyor.
+            // Yani worker bir daha başladığında eski kayıtları tekrar baştan okumuyor.
             var checkpoint = await connection.QuerySingleOrDefaultAsync<ProjectionCheckpoint>(
                 """
             SELECT
@@ -84,6 +88,11 @@ public sealed class LatestDeviceStateProjectionWorker : BackgroundService
                 new { ProjectionName },
                 tx);
 
+
+
+            // Batch Data çekme ...
+            // Kritik !!  Burada sadece checkpoint’ten sonraki kayıtları alıyoruz
+            // sadece recorded_at_utc > lastRecordedAtUtc yetmiyor ! Çünkü aynı timestamp’e sahip birden fazla kayıt olabilir.
             var lastRecordedAtUtc = checkpoint?.LastRecordedAtUtc ?? DateTime.MinValue;
             var lastId = checkpoint?.LastId ?? Guid.Empty;
 
@@ -120,8 +129,10 @@ public sealed class LatestDeviceStateProjectionWorker : BackgroundService
             }
 
 
-            // buradaki WHERE EXCLUDED çok önemli;
-            // Çünkü Eski telemetry kaydı sonradan gelirse, yeni state’i bozmasın.
+            // "Projection upsert" :  buradaki WHERE EXCLUDED çok önemli;
+            // Çünkü Eski telemetry kaydı sonradan gelirse, yeni state’i bozmasın. Yani Geç gelen eski telemetry → yeni state’i overwrite edemez
+            // NOT : "EXCLUDED.recorded_at_utc >= latest_device_state.recorded_at_utc" demek;
+            // Sadece yeni gelen kayıt mevcut state’ten daha yeni veya eşitse update et. demektir..
             foreach (var row in rows)
             {
                 await connection.ExecuteAsync(
