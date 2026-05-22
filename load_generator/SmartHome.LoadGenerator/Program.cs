@@ -78,6 +78,7 @@ var actualRpm = actualRps * 60;
 
 Console.WriteLine();
 Console.WriteLine("=== Result ===");
+Console.WriteLine($"Completed at : {DateTime.Now}");
 Console.WriteLine($"Success      : {success}");
 Console.WriteLine($"Failed       : {failed}");
 Console.WriteLine($"Duration     : {totalSw.Elapsed.TotalSeconds:N2} sec");
