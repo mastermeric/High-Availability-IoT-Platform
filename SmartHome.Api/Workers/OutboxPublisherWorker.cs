@@ -54,7 +54,29 @@ public sealed class OutboxPublisherWorker : BackgroundService
             .Handle<Exception>(IsRabbitMqFailure)
             .CircuitBreakerAsync(
                 exceptionsAllowedBeforeBreaking: 3,
-                durationOfBreak: TimeSpan.FromSeconds(30));
+                durationOfBreak: TimeSpan.FromSeconds(30),
+
+                // Bu loglarla Circuit Breaker State leri görünür olur
+                // Circuit Breaker "Open oldu mu ?" ,  "Kaç kere oldu ?"  "Half - Open oldu mu ?" vs
+                onBreak: (ex, breakDelay) =>
+                {
+                    _logger.LogWarning(
+                        ex,
+                        "Circuit BREAKER OPEN. RabbitMQ publish suspended for {BreakDelaySeconds} seconds.",
+                        breakDelay.TotalSeconds);
+                },
+
+                onReset: () =>
+                {
+                    _logger.LogInformation(
+                        "Circuit BREAKER CLOSED. RabbitMQ publish resumed.");
+                },
+
+                onHalfOpen: () =>
+                {
+                    _logger.LogInformation(
+                        "Circuit BREAKER HALF-OPEN. Testing RabbitMQ connectivity.");
+                });
 
         _policy = Policy.WrapAsync(_retryPolicy, _circuitBreakerPolicy);
     }
@@ -217,13 +239,28 @@ public sealed class OutboxPublisherWorker : BackgroundService
             await _channel.ExchangeDeclareAsync(exchange: _options.ExchangeName, type: ExchangeType.Topic, durable: true, autoDelete: false, cancellationToken: ct);
             return true;
         }
-        catch { return false; }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "RabbitMQ connection check failed.");
+
+            return false;
+        }
     }
 
     private async Task<bool> EnsureDatabaseReadyAsync(CancellationToken ct)
     {
-        try { await using var connection = await _dataSource.OpenConnectionAsync(ct); await connection.ExecuteAsync("SELECT 1"); return true; }
-        catch { NpgsqlConnection.ClearAllPools(); return false; }
+        try { await using var connection = await _dataSource.OpenConnectionAsync(ct); await connection.ExecuteAsync("SELECT 1"); return true; }       
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "Database health check failed.");
+
+            NpgsqlConnection.ClearAllPools();
+            return false;
+        }
     }
 
     private sealed class OutboxMessageRow
