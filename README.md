@@ -31,4 +31,5 @@ A self-hosted, cloud-native IoT reference architecture designed to handle 10M+ e
 <img width="436" height="634" alt="arge5" src="https://github.com/user-attachments/assets/49fab65d-1b43-42bd-9cd4-6ec5a04bb4a2" />
 
 ## This is the test apartment with lots of Actuators/ Edge Devices
-<img width="1484" height="1488" alt="IMG_20200514_092944" src="https://github.com/user-attachments/assets/d4f190b0-2488-4131-bca2-89bf9c23713e" />
+<img width="1984" height="1487" alt="IMG_20200514_093619" src="https://github.com/user-attachments/assets/3443b0db-4550-429b-ba87-e4d5234a2cfa" />
+
